@@ -6,7 +6,7 @@
 > or temporal purge gap. The dramatic model degradation on holdout data observed here motivated many
 > of the architectural improvements in the current framework.
 >
-> For the current tutorial, see [[Tutorial Retail Churn]].
+> For the current tutorial, see [[Retail Retention Tutorial|Tutorial-Retail-Churn]].
 
 ---
 
