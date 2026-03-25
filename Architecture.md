@@ -68,11 +68,11 @@ Notebook 02 runs source-level integrity checks (duplicates, missingness, date lo
 
 Notebook 03 merges all Bronze outputs on `(entity_id, as_of_date)` into a unified feature matrix using the `TemporalMerger`. Event-level datasets join on both keys; entity-level datasets either broadcast or use as-of joins depending on whether they have a feature timestamp.
 
-Notebooks 04-05 run on the merged dataset: column deep dive (type validation, skewness, encoding hints) and relationship analysis (correlations, redundancy, feature-target associations, interaction opportunities).
+Notebooks 04-05 run on the merged dataset: column deep dive (type validation, skewness, encoding hints) and relationship analysis (correlations, redundancy, feature-target associations, interaction opportunities). Notebook 05 concludes with **statistical feature selection** -- variance and pairwise-correlation filters that produce `drop_weak` and `drop_multicollinear` recommendations persisted to `merged/recommendations.yaml`.
 
 ### Phase III -- Gold: Modeling and Production
 
-Notebooks 06-07 consolidate feature opportunities and formalize the training setup (grid selection, split policy, label horizon). Notebook 08 trains baseline models with **entity-grouped temporal cross-validation** (`TemporalEntitySplit`) to prevent entity information leakage.
+Notebooks 06-07 consolidate feature opportunities and formalize the training setup (grid selection, split policy, label horizon). Notebook 08 prepares data for modelling in five stages -- prerequisite validation, feature availability filtering, gold-layer transforms (fitted on train only), entity-aware temporal split with purge gap, and **L1-regularised feature selection** that complements the NB05 statistical drops. It then trains baseline models with **entity-grouped temporal cross-validation** (`TemporalEntitySplit`) to prevent entity information leakage.
 
 Notebook 09 aligns model output with business objectives. Notebook 10 generates production pipeline code for both local and Databricks execution. Notebook 11 validates that scoring reproduces training features identically.
 
@@ -81,7 +81,7 @@ Notebook 09 aligns model output with business objectives. Notebook 10 generates 
 | Layer | Scope | Notebooks | What Happens |
 |-------|-------|-----------|--------------|
 | **Intent** | Contract | 00 | Objective, posture, horizon, control variables, snapshot grid |
-| **Landing** | Raw → Delta | 01 | Dataset fingerprinting, data discovery, Delta table creation |
+| **Landing** | Raw → Delta | 01 | Dataset fingerprinting, data discovery, entity key resolution, Delta table creation |
 | **Bronze-Event** | Temporal evidence | 01a-01d | Temporal deep dive, quality, patterns, aggregation |
 | **Bronze-Entity** | Source cleanup | 02 | Integrity checks per dataset before merge |
 | **Silver** | Unified features | 03, 04, 05 | Temporal merge, column analysis, relationship analysis |
@@ -105,10 +105,10 @@ Notebook 09 aligns model output with business objectives. Notebook 10 generates 
 | 03 | Dataset Merge | Temporal merge into unified feature matrix |
 | 04 | Column Deep Dive | Column-level analysis on merged data |
 | 04a | Text Columns Deep Dive | NLP analysis (conditional) |
-| 05 | Relationship Analysis | Correlations, redundancy, interactions |
+| 05 | Relationship Analysis | Correlations, redundancy, interactions, statistical feature selection |
 | 06 | Feature Opportunities | Transformation and encoding candidates |
 | 07 | Modeling Readiness | Training grid, split policy, label horizon |
-| 08 | Baseline Experiments | Model training with entity-grouped temporal CV |
+| 08 | Baseline Experiments | L1 feature selection, gold transforms, model training with temporal CV |
 | 09 | Business Alignment | Intervention strategies, risk thresholds, ROI |
 | 10 | Spec Generation | Production pipeline code generation |
 | 11 | Scoring Validation | Train/serve skew validation |
@@ -136,6 +136,51 @@ A deterministic set of `as_of_date` values that defines when point-in-time snaps
 ### Objective Support Voting
 
 Notebook 01 records objective support evidence (strength 0-3 per objective) during data discovery via `derive_objective_support()`. Notebooks 01a-01c contribute snapshot grid votes (cadence and date range evidence) during temporal exploration. These are aggregated into a synthesis that shows which objectives the data can support and where gaps exist. See [[Model Intent and Objective Support]].
+
+### Entity Key Resolution (Landing Only)
+
+Not every source dataset contains the entity column directly. Notebook 00 detects these datasets and creates `KeyResolutionStep` entries that describe how to join through a bridge dataset to obtain the entity column (e.g., join `case_history` → `case` on `CASE_ID` to obtain `ACCOUNT_ID`).
+
+Notebook 01 applies these steps once at landing time via `resolve_single_dataset_keys()`. After resolution, the entity column is present in the Delta table written to `landing/{dataset_name}/`. All downstream stages (Bronze, Silver, Gold) operate on data that already contains the entity column — no further key resolution is attempted.
+
+If a resolution step references columns that no longer exist (e.g., schema changed between NB00 and NB01), the step is skipped with a warning rather than failing the notebook.
+
+### Timestamp Sanitization at System Boundaries
+
+All timezone information is removed and extreme timestamps are clamped at the point where data enters the system. Source systems (e.g., Salesforce, Databricks tables) often store timestamps as `timestamp[us, tz=Etc/UTC]` with sentinel values (e.g., year 0017 for nulls). These must be sanitized BEFORE wrapping as pyspark.pandas, because pyspark.pandas operations may internally create Python UDFs that serialize data through Arrow, and Arrow cannot represent timestamps outside the nanosecond range (years 1678-2262).
+
+`sanitize_spark_timestamps(spark_df)` combines `strip_spark_timestamp_tz()` (cast `TimestampType` → `timestamp_ntz`) and `clamp_spark_timestamps()` (null values outside years 1678-2261). It is automatically applied in two places:
+
+1. **`as_pandas_api(spark_df)`** — the gateway from native Spark to pyspark.pandas. Every Spark DataFrame converted to pyspark.pandas is sanitized first, ensuring no downstream pyspark.pandas operation encounters extreme or tz-aware timestamps.
+2. **`DatabricksDelta.read()`** — sanitizes before wrapping the loaded Delta table as pyspark.pandas.
+
+On the pandas path, `normalize_timestamps()` delegates to the internal `_normalize_timestamp_columns()` which calls `tz_localize(None)` on any tz-aware column. The public API is always `normalize_timestamps()` — it dispatches to the correct backend (pandas or pyspark.pandas).
+
+Additional safety nets exist at the write boundary (`clamp_distributed_timestamps` in `_write_delta`, `clamp_spark_timestamps` in `DatabricksDelta.write()`), but these are defense-in-depth — the primary sanitization happens at the input boundary.
+
+All downstream stages (Bronze through Gold) operate exclusively on tz-naive timestamps.
+
+### Two-Step Feature Selection (Notebooks 05 and 08)
+
+Feature selection is split across two notebooks because each step requires different inputs and serves a different purpose.
+
+**Step 1 -- Statistical Filters (NB05):** Runs on the merged silver feature matrix *before* any train/test split. Identifies features to drop based on properties intrinsic to the data:
+
+| Filter | What it catches | Threshold |
+|--------|----------------|-----------|
+| **Variance** | Near-constant features that carry no signal | Configurable (`VARIANCE_THRESHOLD`, default 0.01) |
+| **Pairwise correlation** | Redundant pairs where the weaker predictor is dropped | Configurable (`CORRELATION_THRESHOLD`, default 0.95) |
+
+Results are persisted as `drop_multicollinear` and `drop_weak` recommendations in `merged/recommendations.yaml`.
+
+**Step 2 -- L1-Regularised Selection (NB08):** Runs *after* the temporal train/test split, on training data only. Fits a logistic regression with L1 penalty -- features whose coefficients shrink to zero under regularisation have no marginal predictive value after accounting for inter-feature correlations. This catches features that passed the NB05 filters individually but add nothing in the presence of other features.
+
+The two steps are deliberately separated:
+
+- NB05 filters are **data-intrinsic** (variance, redundancy) and do not require a target split. They run early so that downstream analysis (NB06-07) and gold-layer transforms operate on a cleaner feature set.
+- NB08 L1 selection is **model-aware** and must run after the temporal split to avoid target leakage from the test set into the selection process.
+
+Both steps write their results to `merged/recommendations.yaml`. NB08 gates NB05 drops behind `APPLY_NB05_DROPS` and its own L1 pass behind `L1_FEATURE_SELECTION_ENABLED`, so either step can be toggled independently.
 
 ### Entity-Aware Temporal Cross-Validation
 
@@ -172,6 +217,7 @@ class DeltaStorage(ABC):
     def write(self, df, path, mode="overwrite", partition_by=None, metadata=None): ...
     def merge(self, df, path, condition, update_cols=None): ...
     def history(self, path) -> List[Dict]: ...
+    def optimize(self, path, z_order_columns=None): ...
     def vacuum(self, path, retention_hours=168): ...
     def exists(self, path) -> bool: ...
 ```
@@ -181,6 +227,41 @@ class DeltaStorage(ABC):
 - **`PRODUCTION_DIR` defaults to `EXPERIMENTS_DIR`** -- experiments and production share the same Delta tables until you explicitly separate them.
 - **`PipelineContext.build_commit_metadata()`** attaches `run_id`, `pipeline_stage`, `run_type`, and `timestamp` to every Delta commit.
 - **Version-pinned reads**: `storage.read(path, version=3)` gives you an exact historical snapshot for reproducibility.
+
+### OPTIMIZE + Z-ORDER After Writes
+
+Every Delta write in the pipeline is followed by an automatic `OPTIMIZE` with `Z-ORDER` on the columns most frequently used in downstream reads. This compacts small files produced by the write and clusters rows by the z-order columns, enabling data skipping on subsequent reads.
+
+The `DeltaStorage` interface exposes a single method:
+
+```python
+def optimize(self, path: str, z_order_columns: Optional[List[str]] = None) -> None: ...
+```
+
+| Implementation | Compact | Z-ORDER |
+|----------------|---------|---------|
+| `LocalDelta` (delta-rs) | `dt.optimize.compact()` | `dt.optimize.z_order(columns)` |
+| `DatabricksDelta` (delta-spark) | `dt.optimize().executeCompaction()` | `dt.optimize().executeZOrderBy(columns)` |
+
+Z-ORDER columns are chosen per stage based on the join keys used by downstream notebooks:
+
+| Stage | Z-ORDER Columns | Why |
+|-------|----------------|-----|
+| Landing | `(entity_col, time_col)` | NB01d aggregates by entity + time window |
+| Bronze Event (aggregated) | `(entity_col, as_of_date)` | NB03 merges on entity + snapshot date |
+| Bronze Entity | `(entity_col)` | NB03 joins on entity key |
+| Silver | `(entity_id, as_of_date)` | NB04-08 filter/group by entity and date |
+| Gold | `(entity_id, event_timestamp)` | Training and scoring read by entity |
+
+The optimization applies in three contexts:
+
+1. **Exploration notebooks** — `optimize_delta()` helper in `active_dataset_store.py` is called after `save_active_dataset()` (NB01), `save_aggregated_dataset()` (NB01d), and `delta.write()` (NB03). Columns are derived from findings (entity column, detected timestamp) or from the post-merge standard (`entity_id`, `as_of_date`).
+
+2. **Generated local pipelines** — Each template calls `get_delta(force_local=True).optimize(str(output_path), z_cols)` after writing. Column guards (`if c in df.columns`) ensure the call succeeds even if a column is absent.
+
+3. **Generated Databricks pipelines** — Each template calls `DeltaTable.forName(spark, output_table).optimize().executeZOrderBy(z_cols)` after `saveAsTable()`. Same column guards using Spark schema field names.
+
+When no z-order columns are available (e.g., column not present in the DataFrame), the call falls back to compaction-only, which still reduces small file overhead.
 
 ## Run Namespace
 
@@ -259,11 +340,52 @@ Notebook 10 generates deterministic production pipelines in two tracks:
 
 Both generators read from `FindingsParser` (with optional `RunNamespace` integration) and produce parallel Bronze notebooks that merge in Silver, then flow through Gold. The Databricks track uses `dbutils.notebook.run()` for orchestration and `format("delta").saveAsTable()` for storage.
 
+### Framework Imports in Generated Code
+
+Generated pipeline code should minimize dependencies on the exploration framework. Allowed imports are limited to modules that provide runtime functionality the pipeline genuinely needs (transforms, storage adapters, compat layer, data splitting, feature profiling, run namespace). When a framework import is necessary to ensure parity between exploration and production — for example, reading the canonical recommendations at runtime so drop reasons stay in sync — it is acceptable. The test `test_no_framework_imports` enforces the allowlist; add new entries only when the import is required for exploration/production parity and cannot be replaced by data emitted at generation time without risking drift.
+
 ### Naming Convention
 
 - **Composite Name (CN)**: `{readable_prefix}__{7char_hash}` derived from sorted source names
 - **Readable prefix**: first 4 characters of each word, lowercase, joined with `_`
 - **Stage naming**: `bronze_entity_{source}`, `silver_featureset_{CN}`, `gold_features_{CN}`
+
+## Notebook Data Sources
+
+Each notebook loads data from a specific pipeline stage. Post-merge notebooks (04+) always load from `silver_merged`; they never fall back to per-dataset landing or bronze data. This ensures recommendations target column names that actually exist in the merged feature matrix.
+
+| Notebook | Data Source | Findings Source | Loading Function |
+|----------|-------------|-----------------|------------------|
+| 01, 01a-01d | Landing (per dataset) | Per-dataset | `load_active_dataset` |
+| 02 | Bronze (per dataset, post-aggregation) | Per-dataset | `load_active_dataset` |
+| 03 | Bronze (all datasets) | Per-dataset (all) | `RunNamespace.discover_all_findings` |
+| 04-05 | **Silver merged** | **Merged findings** (`prefer_merged=True`) | `require_silver_merged` |
+| 06-09 | **Silver merged** | **Merged findings** (`prefer_merged=True`) | `require_silver_merged` |
+| 10 | N/A (code generation) | Merged findings + merged recommendations | `FindingsParser` |
+
+`require_silver_merged` raises `FileNotFoundError` if `silver_merged/` does not exist. There is no fallback to landing or bronze data — NB03 must have run first.
+
+## Recommendation Data Flow
+
+Recommendations are layered (Bronze, Silver, Gold) and accumulate across notebooks. Per-dataset recommendations merge into a single `merged/recommendations.yaml` at the transition from per-dataset to post-merge notebooks.
+
+```
+Per-Dataset Phase                       Post-Merge Phase
+─────────────────                       ────────────────
+NB01 → {dataset}/recs.yaml ──┐
+NB02 → {dataset}/recs.yaml ──┼── NB04 merges into merged/recommendations.yaml
+                              │         │
+                              │         ├── NB04 appends Gold recs (transforms, encoding)
+                              │         ├── NB05 reads merged, appends relationship recs
+                              │         ├── NB06-07 read merged, append feature recs
+                              │         ▼
+                              │   merged/recommendations.yaml (cumulative)
+                              │         │
+                              │         ▼
+                              └── NB10 reads merged recs → FindingsParser → pipeline code
+```
+
+**NB04 is the merge point.** It collects all `*_recommendations.yaml` files from each dataset's findings directory and merges them via `RecommendationRegistry.merge()` before adding its own Gold-layer recommendations. All subsequent notebooks read from and write to `merged/recommendations.yaml`.
 
 ## From Exploration to Production
 
@@ -346,6 +468,8 @@ tests/                              # Test suite (7900+ tests, 91%+ coverage)
 6. **Train/test split is entity-aware and temporally purged.** Never row-random. `TemporalEntitySplit` ensures all rows of an entity stay together, with optional purge gap.
 
 7. **Each notebook produces something that is not re-evaluated later.** Temporal evidence drives grid design. Aggregation happens once. Cleanup happens before merge. Production faithfully replicates exploration.
+
+8. **Feature selection is two-step: data-intrinsic (NB05) then model-aware (NB08).** NB05 removes variance-dead and pairwise-redundant features before any split. NB08 applies L1-regularised selection on training data only, catching features that are individually plausible but collectively redundant. Splitting the steps avoids target leakage from the test set into the selection process while still cleaning the feature set early for downstream analysis.
 
 ## Next Steps
 
