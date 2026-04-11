@@ -105,7 +105,7 @@ Notebook 09 aligns model output with business objectives. Notebook 10 generates 
 | 03 | Dataset Merge | Temporal merge into unified feature matrix |
 | 04 | Column Deep Dive | Column-level analysis on merged data |
 | 04a | Text Columns Deep Dive | NLP analysis (conditional) |
-| 05 | Relationship Analysis | Correlations, redundancy, interactions, statistical feature selection |
+| 05 | Relationship Analysis | Correlations, redundancy, interactions, statistical feature selection. IID-sensitive stats (target correlations, pairwise Pearson, Cohen's d, Cramer's V, leakage gate) route through a single penultimate time slice shared with NB08's rescue selector; variance and null counts stay on the full panel. See `docs/nb05_time_slice_relationship_plan.md`. |
 | 06 | Feature Opportunities | Transformation and encoding candidates |
 | 07 | Modeling Readiness | Training grid, split policy, label horizon |
 | 08 | Baseline Experiments | L1 feature selection, gold transforms, model training with temporal CV |
@@ -178,6 +178,8 @@ Results are persisted as `drop_multicollinear` and `drop_weak` recommendations i
 1. **NB05 drops applied** — features flagged as `drop_multicollinear` or `drop_weak` are removed immediately.
 2. **Statistical filters on new features only** — features added after NB05 (interactions, ratios, composites, gold transforms) are identified via `feature_selection_config.analyzed_features`. Variance and correlation filters run on these new features only, using NB05's original thresholds. Base features that already passed NB05 are protected via `candidate_features` — they cannot be dropped by variance or correlation, but new features that correlate with them will be dropped. This avoids recomputing the full correlation matrix for features already vetted by NB05.
 3. **L1 selection** — fits a logistic regression with L1 penalty on *all* remaining features (base + new). Features whose coefficients shrink to zero have no marginal predictive value and are dropped.
+
+**Chi-Squared Rescue Selection (NB08, default since 2026-04):** the GBDT-importance stage now runs in `chi_squared_rescue` mode by default (`GBDT_SELECTION_MODE` knob). Instead of `chi-squared → L1 → GBDT` chained on the full snapshot grid, it picks a single penultimate-snapshot slice (one row per entity, label-complete, IID), runs chi-squared on that slice as the primary selector, and then trains XGBoost (and optionally L1) on the same slice but restricted to the chi-squared **drop pool**. The union of the three keep sets is the final selected feature set; every dropped feature carries a triple-consensus `drop_rescue_consensus` audit dict (chi rank + L1 coefficient + GBDT total_gain + slice metadata). This addresses chi-squared's documented bias against time-varying features in `N_entities × N_snapshots` panel data without inflating compute cost — slicing collapses the rescue training data by an order of magnitude, and the Spark dispatch reuses the existing batched primitives (`_spark_chi_squared_selection`, `_spark_gbdt_importance_selection`, `_spark_l1_selection`) so the path stays distributed and chunked. Legacy chain mode remains available behind `GBDT_SELECTION_MODE = "chain"` for A/B comparison. See `docs/chi_squared_rescue_selection_plan.md` for the design.
 
 The two steps are deliberately separated:
 
